@@ -24,8 +24,8 @@ or examine the examples in builds/trip5 and make your own!
   #include "../../myoptions.h" // write your variable values here
 #endif
 
-#if !(defined(ARDUINO_ESP32_DEV) || defined(ARDUINO_ESP32S3_DEV))
-  #error Only ARDUINO_ESP32_DEV or ARDUINO_ESP32S3_DEV boards are supported!
+#if !(defined(ARDUINO_ESP32_DEV) || defined(ARDUINO_ESP32S3_DEV) || defined(ARDUINO_ESP32S31_DEV))
+  #error Only ARDUINO_ESP32_DEV, ARDUINO_ESP32S3_DEV or ARDUINO_ESP32S31_DEV boards are supported!
 #endif
 
 #if !defined(BOARD_HAS_PSRAM)

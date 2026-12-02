@@ -311,8 +311,8 @@ Audio::Audio(bool internalDAC /* = false */, uint8_t channelEnabled /* = I2S_SLO
     m_i2s_num = i2sPort;  // i2s port number
 
     // -------- I2S configuration -------------------------------------------------------------------------------------------
-#if ESP_IDF_VERSION_MAJOR == 5
-    m_i2s_chan_cfg.id            = (i2s_port_t)m_i2s_num;  // I2S_NUM_AUTO, I2S_NUM_0, I2S_NUM_1
+#if ESP_IDF_VERSION_MAJOR >= 5
+    m_i2s_chan_cfg.id            = (int)m_i2s_num;         // I2S_NUM_AUTO, I2S_NUM_0, I2S_NUM_1
     m_i2s_chan_cfg.role          = I2S_ROLE_MASTER;        // I2S controller master role, bclk and lrc signal will be set to output
     // 64 x 256 frames = 16384 frames, which is 682 ms at 24000 Hz and 341 ms at 48000 Hz.  The audio task runs on
     // core 0 at priority 6, BELOW lwIP (18) and the WiFi driver (23), so a burst of network work - a playlist poll, a
@@ -379,7 +379,7 @@ Audio::Audio(bool internalDAC /* = false */, uint8_t channelEnabled /* = I2S_SLO
     }
     i2s_zero_dma_buffer((i2s_port_t) m_i2s_num);
 
-#endif // ESP_IDF_VERSION_MAJOR == 5
+#endif // ESP_IDF_VERSION_MAJOR >= 5
     for(int i = 0; i < 3; i++) {
         m_filter[i].a0 = 1;
         m_filter[i].a1 = 0;
@@ -397,7 +397,7 @@ Audio::~Audio() {
     // InBuff.~AudioBuffer(); #215 the AudioBuffer is automatically destroyed by the destructor
     setDefaults();
 
-#if ESP_IDF_VERSION_MAJOR == 5
+#if ESP_IDF_VERSION_MAJOR >= 5
     i2s_channel_disable(m_i2s_tx_handle);
     i2s_del_channel(m_i2s_tx_handle);
 #else
@@ -438,7 +438,7 @@ void Audio::reservePsram() {
 }
 //--------------------------------------------------------------------------------------------------------------------------------------------------
 esp_err_t Audio::I2Sstart(uint8_t i2s_num) {
-#if ESP_IDF_VERSION_MAJOR == 5
+#if ESP_IDF_VERSION_MAJOR >= 5
     return i2s_channel_enable(m_i2s_tx_handle);
 #else
     // It is not necessary to call this function after i2s_driver_install() (it is started automatically),
@@ -448,7 +448,7 @@ esp_err_t Audio::I2Sstart(uint8_t i2s_num) {
 }
 
 esp_err_t Audio::I2Sstop(uint8_t i2s_num) {
-#if ESP_IDF_VERSION_MAJOR == 5
+#if ESP_IDF_VERSION_MAJOR >= 5
     return i2s_channel_disable(m_i2s_tx_handle);
 #else
     return i2s_stop((i2s_port_t)i2s_num);
@@ -2792,7 +2792,7 @@ i2swrite:
     // another guess.  `short` counts writes that accepted fewer bytes than they offered.
     const size_t   wrWant = (size_t)validSamples * (size_t)sampleSize;
     const uint32_t wrT0   = micros();
-#if(ESP_IDF_VERSION_MAJOR == 5)
+#if(ESP_IDF_VERSION_MAJOR >= 5)
     err = i2s_channel_write(m_i2s_tx_handle, (int16_t*)m_outBuff + count, validSamples * sampleSize, &i2s_bytesConsumed, 10);
 #else
     err = i2s_write((i2s_port_t)m_i2s_num, (int16_t*)m_outBuff + count, validSamples * sampleSize, &i2s_bytesConsumed, 10);
@@ -5816,7 +5816,7 @@ bool Audio::setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t DIN, int8_
     esp_err_t result = ESP_OK;
 
     if(m_f_internalDAC) {
-#if(ESP_IDF_VERSION_MAJOR != 5)
+#if(ESP_IDF_VERSION_MAJOR < 5)
         i2s_set_pin((i2s_port_t)m_i2s_num,  NULL);
 #endif
         return true;
@@ -5829,7 +5829,7 @@ bool Audio::setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t DIN, int8_
     log_e("Arduino Version must be 2.0.8 or higher!");
 #endif
 
-#if(ESP_IDF_VERSION_MAJOR == 5)
+#if(ESP_IDF_VERSION_MAJOR >= 5)
     i2s_std_gpio_config_t gpio_cfg = {};
     gpio_cfg.bclk = (gpio_num_t)BCLK;
     gpio_cfg.din = (gpio_num_t)DIN;
@@ -5998,7 +5998,7 @@ uint8_t Audio::getChannels() {
 //****************************************************************************************
 void Audio::reconfigI2S(){
 
-#if ESP_IDF_VERSION_MAJOR == 5
+#if ESP_IDF_VERSION_MAJOR >= 5
     I2Sstop(0);
 
     if(getBitsPerSample() == 8 && getChannels() == 2) m_i2s_std_cfg.clk_cfg.sample_rate_hz = getSampleRate() * 2;

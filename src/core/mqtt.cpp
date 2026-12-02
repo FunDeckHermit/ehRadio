@@ -1,6 +1,7 @@
 #include "options.h"
 
 #include <esp_log.h>
+#include <esp_crt_bundle.h>
 #include <WiFi.h>
 #include "commandhandler.h"
 #include "audiohandlers.h"
@@ -68,7 +69,7 @@ void Mqtt::loop() {
     processPendingMessage();
   }
 
-  if (!mqttClient.connected()) return;
+  if (!connected()) return;
 
   // Publishing is state-driven: the request flags force a refresh (they matter after a (re)connect), and
   // otherwise a status waits for the values to settle, because a station switch walks through mismatches.
@@ -132,12 +133,10 @@ void Mqtt::applySettings() {
 
   if (!config.store.mqttenable || strlen(config.store.mqtthost) == 0 || config.store.mqttport == 0 || strlen(config.store.mqttuser) == 0 || strlen(config.store.mqtttopic) == 0) {
     if (clientStarted) {
-      // The library's disconnect() waits for its own client task, and stops a client that is still
-      // starting, so it can only run from here.
+      // esp_mqtt_client_stop() waits for the client task to exit, so it can only run from here.
       publishOfflineBeforeDisconnect();
       FUNCTIONLOG("MQTT", "Disconnecting (%s)", config.store.mqttenable ? "host not configured" : "disabled");
-      mqttClient.disconnect();
-      clientStarted = false;
+      stopClient();
     }
     statusRequested = false;
     volumeRequested = false;
@@ -157,51 +156,71 @@ void Mqtt::applySettings() {
 
   // Re-applying an identical configuration to a live session would only tear it down and rebuild it,
   // which is what "Apply Changes" does when nothing changed; while disconnected an apply still runs.
-  if (clientStarted && mqttClient.connected()
+  if (clientStarted && connected()
       && strcmp(uri, serverUri) == 0
       && strcmp(config.store.mqttuser, appliedUser) == 0
       && strcmp(config.store.mqttpass, appliedPass) == 0) {
     return;
   }
 
-  if (!callbacksBound) {
-    // The library keeps its callbacks in std::vector, so binding them on every apply (this runs again
-    // on each mqttenable change) would stack duplicates and repeat subscribe/publish.
-    mqttClient.onConnect(_onConnect);
-    mqttClient.onDisconnect(_onDisconnect);
-    mqttClient.onMessage(_onMessage); // the library reassembles multipart and NUL-terminates the payload
-    callbacksBound = true;
-  }
-
   if (clientStarted) {
-    // Stop whatever the previous configuration left running: the library's start is not idempotent,
+    // Stop whatever the previous configuration left running: esp_mqtt_client_start() is not idempotent,
     // and connected() is still false while a client is coming up.
     publishOfflineBeforeDisconnect();
-    mqttClient.disconnect();
-    clientStarted = false;
+    stopClient();
   }
 
-  strlcpy(serverUri, uri, sizeof(serverUri)); // setServer() keeps this pointer, so it has to outlive it
+  strlcpy(serverUri, uri, sizeof(serverUri)); // the client keeps this pointer, so it has to outlive it
   strlcpy(appliedUser, config.store.mqttuser, sizeof(appliedUser));
   strlcpy(appliedPass, config.store.mqttpass, sizeof(appliedPass));
 
-  mqttClient.setServer(serverUri);
+  esp_mqtt_client_config_t cfg = {};
+  cfg.broker.address.uri = serverUri;
+#ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+  cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
+#endif
+  cfg.credentials.username = config.store.mqttuser;
+  cfg.credentials.authentication.password = config.store.mqttpass;
   // The keepalive doubles as the availability latency: the broker publishes the will after 1.5x this.
-  mqttClient.setKeepAlive(MQTT_KEEPALIVE);
-  mqttClient.setCleanSession(true);
-  mqttClient.setAutoReconnect(true); // the ESP-IDF client reconnects on its own; no timer needed
-  mqttClient.setBufferSize(sizeof(status) + sizeof(topic) + 128);
-  // Library default stack (6144) at a network-tier priority: commands run on the netserver loop, not
-  // here, and a higher priority would preempt the stream and display tasks during their TLS work.
-  mqttClient.setTaskStackAndPriority(6144, NET_TASK_PRIORITY);
-  if (strlen(config.store.mqttuser) > 0) mqttClient.setCredentials(config.store.mqttuser, config.store.mqttpass);
+  cfg.session.keepalive = MQTT_KEEPALIVE;
+  cfg.session.disable_clean_session = false;
   // The will is the whole point of the availability topic: it fires only when this session dies without a
   // DISCONNECT, which is what a power cut, a crash or deep sleep look like from the broker's side.
-  mqttClient.setWill(availabilityTopic, 1, true, MQTT_OFFLINE, strlen(MQTT_OFFLINE));
+  cfg.session.last_will.topic = availabilityTopic;
+  cfg.session.last_will.msg = MQTT_OFFLINE;
+  cfg.session.last_will.msg_len = strlen(MQTT_OFFLINE);
+  cfg.session.last_will.qos = 1;
+  cfg.session.last_will.retain = 1;
+  cfg.network.disable_auto_reconnect = false; // the ESP-IDF client reconnects on its own; no timer needed
+  // Stack at a network-tier priority: commands run on the netserver loop, not here, and a higher priority
+  // would preempt the stream and display tasks during their TLS work.
+  cfg.task.stack_size = 6144;
+  cfg.task.priority = NET_TASK_PRIORITY;
+  cfg.buffer.size = sizeof(status) + sizeof(topic) + 128;
+
+  mqttClient = esp_mqtt_client_init(&cfg);
+  if (mqttClient == nullptr) {
+    FUNCTIONLOG("MQTT", "Client init failed");
+    return;
+  }
+  esp_mqtt_client_register_event(mqttClient, MQTT_EVENT_ANY, _onEvent, nullptr);
 
   FUNCTIONLOG("MQTT", "Connecting to %s", serverUri);
-  mqttClient.connect();
   clientStarted = true;
+  if (esp_mqtt_client_start(mqttClient) != ESP_OK) {
+    FUNCTIONLOG("MQTT", "Client start failed");
+  }
+}
+
+// Blocks until the client task has exited, so it runs only from applySettings(), never from the MQTT task.
+void Mqtt::stopClient() {
+  if (mqttClient != nullptr) {
+    esp_mqtt_client_stop(mqttClient);
+    esp_mqtt_client_destroy(mqttClient);
+    mqttClient = nullptr;
+  }
+  linkUp = false;
+  clientStarted = false;
 }
 
 // ---- State tracking: report what settled, not what happened to be true for a moment ----
@@ -300,12 +319,13 @@ void Mqtt::processPendingMessage() {
 
 // Runs on the library's MQTT task, which uses a local buffer because topic[]/status[] belong to loop().
 void Mqtt::_onConnect(bool sessionPresent) {
+  mqtt.linkUp = true;
   FUNCTIONLOG("MQTT", "Connected (session present: %s)", sessionPresent ? "yes" : "no");
   // Only topics registered through onTopic() are resubscribed by the library, and this command topic is
   // configured at runtime, so subscribe explicitly on every (re)connect.
   char sub[topicSize];
   snprintf(sub, sizeof(sub), "%s%s", config.store.mqtttopic, "command");
-  mqtt.mqttClient.subscribe(sub, 2);
+  esp_mqtt_client_subscribe_single(mqtt.mqttClient, sub, 2);
   mqtt.rearmRequested = true;          // loop() answers this with resetReported(), then republishes all
   mqtt.availabilityRequested = true;   // the retained online matters most: the will published offline
   mqtt.publishStatus();                // forced, so the attributes do not wait out the settle window
@@ -320,13 +340,14 @@ void Mqtt::publishRetained(const char* payload, uint8_t qos, bool async) {
     FUNCTIONLOG("MQTT", "Refusing to publish an empty payload to %s", topic);
     return;
   }
-  mqttClient.publish(topic, qos, true, payload, (int)strlen(payload), async);
+  if (async) esp_mqtt_client_enqueue(mqttClient, topic, payload, (int)strlen(payload), qos, 1, false);
+  else esp_mqtt_client_publish(mqttClient, topic, payload, (int)strlen(payload), qos, 1);
 }
 
 // A clean DISCONNECT means the broker will not fire the will, so the retained "online" has to be replaced
 // by hand - blocking on QoS 1, so it is acknowledged before the client is stopped underneath it.
 void Mqtt::publishOfflineBeforeDisconnect() {
-  if (!clientStarted || !mqttClient.connected() || lastReportedAvailability != 1) return;
+  if (!clientStarted || !connected() || lastReportedAvailability != 1) return;
   strlcpy(topic, availabilityTopic, sizeof(topic));
   FUNCTIONLOG("MQTT", "Publishing offline before disconnecting");
   publishRetained(MQTT_OFFLINE, 1, false);
@@ -334,7 +355,7 @@ void Mqtt::publishOfflineBeforeDisconnect() {
 }
 
 void Mqtt::publishAvailabilityNow(bool online) {
-  if (!mqttClient.connected()) return;
+  if (!connected()) return;
   strlcpy(topic, availabilityTopic, sizeof(topic));
   publishRetained(online ? MQTT_ONLINE : MQTT_OFFLINE, 1);
   lastReportedAvailability = online ? 1 : 0;
@@ -342,7 +363,7 @@ void Mqtt::publishAvailabilityNow(bool online) {
 
 // The attributes topic: the same text the display shows, title included, and nothing about the state.
 void Mqtt::publishStatusNow() {
-  if (mqttClient.connected()) {
+  if (connected()) {
     zeroBuf();
     sprintf(topic, "%s%s", config.store.mqtttopic, "status");
     char name[statusNameSize] = {0};
@@ -358,7 +379,7 @@ void Mqtt::publishStatusNow() {
 }
 
 void Mqtt::publishStateNow(uint8_t state) {
-  if (!mqttClient.connected() || state > MQTT_ST_BUFFERING) return;
+  if (!connected() || state > MQTT_ST_BUFFERING) return;
   zeroBuf();
   sprintf(topic, "%s%s", config.store.mqtttopic, "state");
   publishRetained(MQTT_STATE_TOKENS[state]);
@@ -366,7 +387,7 @@ void Mqtt::publishStateNow(uint8_t state) {
 }
 
 void Mqtt::publishModeNow() {
-  if (!mqttClient.connected()) return;
+  if (!connected()) return;
   zeroBuf();
   sprintf(topic, "%s%s", config.store.mqtttopic, "mode");
   sprintf(status, "%u", (unsigned)config.getMode()); // 0 web radio, 1 SD card, raw like the volume topic
@@ -375,7 +396,7 @@ void Mqtt::publishModeNow() {
 }
 
 void Mqtt::publishIpNow() {
-  if (!mqttClient.connected()) return;
+  if (!connected()) return;
   zeroBuf();
   sprintf(topic, "%s%s", config.store.mqtttopic, "ip");
   strlcpy(status, WiFi.localIP().toString().c_str(), sizeof(status));
@@ -386,7 +407,7 @@ void Mqtt::publishIpNow() {
 // Carries a revision rather than the URL: the file is served over HTTP, and the CRC32 is the signal that
 // a consumer should fetch it again.  Reading the file is why this runs on request instead of every pass.
 void Mqtt::publishPlaylistNow() {
-  if (!mqttClient.connected()) return;
+  if (!connected()) return;
 
   char revision[revisionSize] = {0};
   File playlist = config.SDPLFS()->open(REAL_PLAYL, "r");
@@ -405,7 +426,7 @@ void Mqtt::publishPlaylistNow() {
 }
 
 void Mqtt::publishVolumeNow() {
-  if (mqttClient.connected()) {
+  if (connected()) {
     zeroBuf();
     sprintf(topic, "%s%s", config.store.mqtttopic, "volume");
     sprintf(status, "%d", config.store.volume); // the shared payload buffer, so publishRetained() guards it too
@@ -415,27 +436,52 @@ void Mqtt::publishVolumeNow() {
 }
 
 void Mqtt::_onDisconnect(bool sessionPresent) {
-  // Reconnecting is the library's job (setAutoReconnect), so this is informational only.
+  mqtt.linkUp = false;
+  // Reconnecting is the client's job (auto reconnect is enabled in applySettings), so this is informational only.
   FUNCTIONLOG("MQTT", "Disconnected (session present: %s)", sessionPresent ? "yes" : "no");
 }
 
-// Runs on the library's MQTT task and must return immediately, so the payload is only copied into the
-// single-slot mailbox loop() drains; no length is passed, but the payload is NUL-terminated.
-void Mqtt::_onMessage(char* topic, char* payload, int retain, int qos, bool dup) {
-  (void)topic; (void)retain; (void)qos; (void)dup;
-  if (payload == nullptr) return;
-  const size_t len = strlen(payload);
-  if (len == 0) return;
-  if (len > MQTT_URL_SIZE) {
-    FUNCTIONLOG("MQTT", "Ignored oversized payload (%d bytes)", (int)len);
+// Single entry point for the ESP-IDF client's events; they run on its MQTT task, so they stay short.
+void Mqtt::_onEvent(void* handlerArgs, esp_event_base_t base, int32_t eventId, void* eventData) {
+  (void)handlerArgs; (void)base;
+  esp_mqtt_event_t* event = static_cast<esp_mqtt_event_t*>(eventData);
+  switch (eventId) {
+    case MQTT_EVENT_CONNECTED:    _onConnect(event->session_present); break;
+    case MQTT_EVENT_DISCONNECTED: _onDisconnect(event->session_present); break;
+    case MQTT_EVENT_DATA:         _onData(event); break;
+    default: break;
+  }
+}
+
+// Runs on the MQTT task and must return immediately: the payload is only copied into the single-slot mailbox
+// loop() drains. The IDF may split a payload across events, so the parts are reassembled here and the result
+// is NUL-terminated, as loop() expects.
+void Mqtt::_onData(const esp_mqtt_event_t* event) {
+  if (event->current_data_offset == 0) {
+    mqtt.incomingLen = 0;
+    mqtt.incomingDropped = false;
+    if (event->total_data_len == 0) return;
+    if (event->total_data_len > (int)MQTT_URL_SIZE) {
+      FUNCTIONLOG("MQTT", "Ignored oversized payload (%d bytes)", event->total_data_len);
+      mqtt.incomingDropped = true;
+    } else if (mqtt.messagePending) {
+      FUNCTIONLOG("MQTT", "Dropping payload, previous command still queued");
+      mqtt.incomingDropped = true;
+    }
+  }
+  if (mqtt.incomingDropped || event->data == nullptr) return;
+  const size_t offset = (size_t)event->current_data_offset;
+  const size_t len = (size_t)event->data_len;
+  if (offset != mqtt.incomingLen || offset + len > MQTT_URL_SIZE) {
+    mqtt.incomingDropped = true;
     return;
   }
-  if (mqtt.messagePending) {
-    FUNCTIONLOG("MQTT", "Dropping payload, previous command still queued");
-    return;
+  memcpy(mqtt.incomingPayload + offset, event->data, len);
+  mqtt.incomingLen = offset + len;
+  if (mqtt.incomingLen >= (size_t)event->total_data_len) {
+    mqtt.incomingPayload[mqtt.incomingLen] = '\0';
+    mqtt.messagePending = true;
   }
-  memcpy(mqtt.incomingPayload, payload, len + 1); // includes the terminator
-  mqtt.messagePending = true;
 }
 
 Mqtt mqtt;

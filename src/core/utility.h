@@ -26,6 +26,8 @@ bool systemLocalTime(struct tm& out);
   #define _IS_RTC(p) ((p)==0||(p)==2||(p)==4||((p)>=12&&(p)<=15)||((p)>=25&&(p)<=27)||((p)>=32&&(p)<=39))
 #elif defined(ARDUINO_ESP32S3_DEV)
   #define _IS_RTC(p) ((p)<=21)
+#elif defined(ARDUINO_ESP32S31_DEV)
+  #define _IS_RTC(p) ((p)<=7)
 #endif
 
 // Build individual wake bits: only include pins on RTC GPIOs; skip pins left at 255

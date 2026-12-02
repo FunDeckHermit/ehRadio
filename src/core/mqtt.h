@@ -3,7 +3,7 @@
 
 #include "options.h"
 #include "config.h"            // STATION_FIELD_LENGTH
-#include <PsychicMqttClient.h> // elims/PsychicMqttClient - the ESP-IDF MQTT client wrapper
+#include <mqtt_client.h>        // ESP-IDF MQTT client (espressif/mqtt component)
 
 static constexpr size_t MQTT_URL_SIZE = 512; // Shared URL buffer cap for MQTT commands, artwork URLs and browse URLs
 
@@ -44,11 +44,13 @@ private:
     uint8_t stateToken;
   };
 
-  PsychicMqttClient mqttClient;
-  char serverUri[serverUriSize];           // setServer() keeps this pointer, so it must outlive the call
-  char availabilityTopic[topicSize];       // setWill() keeps this pointer too, so it cannot be a local
-  bool callbacksBound = false;
-  bool clientStarted = false;              // we called connect(); the library's start is not idempotent
+  esp_mqtt_client_handle_t mqttClient = nullptr; // owned here: created by applySettings(), destroyed by stopClient()
+  volatile bool linkUp = false;            // set by the MQTT event handler, which is the only source of connection state
+  bool connected() const { return linkUp && mqttClient != nullptr; }
+  void stopClient();
+  char serverUri[serverUriSize];           // the client keeps this pointer, so it must outlive the client
+  char availabilityTopic[topicSize];       // the will keeps this pointer too, so it cannot be a local
+  bool clientStarted = false;              // a client exists; a second start would be rejected by IDF
   bool idfLogsConfigured = false;          // IDF transport tags silenced (see MQTT_DEBUG)
   char appliedUser[40];                    // what the running client was configured with, for the no-op skip
   char appliedPass[48];
@@ -63,6 +65,8 @@ private:
   volatile bool availabilityRequested = false;
   volatile bool rearmRequested = false;    // raised by _onConnect; loop() answers it with resetReported()
   volatile bool messagePending = false;    // single-slot mailbox from the MQTT task to loop()
+  size_t incomingLen = 0;                  // bytes of a multi-part payload received so far (MQTT task only)
+  bool incomingDropped = false;            // the payload being received is too big or arrived too early
 
   // reported = what the broker holds for us; candidate = the live values, published only once they stay
   // unchanged for MQTT_STATUS_SETTLE_MS - a station switch mutates name, title and artwork separately.
@@ -106,7 +110,8 @@ private:
   void publishVolumeNow();
   static void _onConnect(bool sessionPresent);
   static void _onDisconnect(bool sessionPresent);
-  static void _onMessage(char* topic, char* payload, int retain, int qos, bool dup);
+  static void _onEvent(void* handlerArgs, esp_event_base_t base, int32_t eventId, void* eventData);
+  static void _onData(const esp_mqtt_event_t* event);
 };
 
 extern Mqtt mqtt;
